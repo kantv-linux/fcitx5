@@ -8,31 +8,40 @@
 #ifndef _FCITX_MODULES_SPELL_SPELL_CUSTOM_DICT_H_
 #define _FCITX_MODULES_SPELL_SPELL_CUSTOM_DICT_H_
 
-#include <cstdint>
+#include <cstddef>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
+#include "fcitx-utils/mappedbuffer.h"
+#include "radixtrie.h"
 
 namespace fcitx {
 
 class SpellCustomDict {
 public:
-    virtual ~SpellCustomDict() {}
+    explicit SpellCustomDict(const std::string &lang);
+    SpellCustomDict(const SpellCustomDict &) = delete;
+    SpellCustomDict &operator=(const SpellCustomDict &) = delete;
+    SpellCustomDict(SpellCustomDict &&) = delete;
+    SpellCustomDict &operator=(SpellCustomDict &&) = delete;
 
-    static SpellCustomDict *requestDict(const std::string &language);
+    static std::unique_ptr<SpellCustomDict>
+    requestDict(const std::string &language);
     static bool checkDict(const std::string &language);
 
     std::vector<std::pair<std::string, std::string>>
-    hint(const std::string &str, size_t limit);
+    hint(const std::string &str, size_t limit) const;
 
-protected:
+private:
     void loadDict(const std::string &lang);
-    int getDistance(const char *word, int utf8Len, const char *dict);
-    virtual bool wordCompare(unsigned int c1, unsigned int c2) = 0;
-    virtual int wordCheck(const std::string &word) = 0;
-    virtual void hintComplete(std::vector<std::string> &hints, int type) = 0;
-    std::vector<char> data_;
-    std::vector<uint32_t> words_;
-    std::string delim_;
+
+    MappedBuffer data_;
+    RadixTrieView trie_;
+    std::string_view stringPool_;
+    size_t maxKeyChars_ = 0;
+    std::string delim_ = " _-,./?!%";
 };
 } // namespace fcitx
 

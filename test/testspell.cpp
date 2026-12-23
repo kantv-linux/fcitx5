@@ -4,18 +4,30 @@
  * SPDX-License-Identifier: LGPL-2.1-or-later
  *
  */
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+#include <span>
+#include "fcitx-utils/charutils.h"
 #include "fcitx-utils/eventdispatcher.h"
 #include "fcitx-utils/key.h"
 #include "fcitx-utils/keysym.h"
 #include "fcitx-utils/log.h"
 #include "fcitx-utils/macros.h"
 #include "fcitx-utils/testing.h"
+#include "fcitx-utils/utf8.h"
 #include "fcitx/addoninstance.h"
 #include "fcitx/addonloader.h"
 #include "fcitx/addonmanager.h"
 #include "fcitx/inputmethodgroup.h"
 #include "fcitx/inputmethodmanager.h"
 #include "fcitx/instance.h"
+#include "radixtrie.h"
+#include "spell_public.h"
 #include "testdir.h"
 #include "testfrontend_public.h"
 
@@ -24,10 +36,334 @@ using namespace fcitx;
 FCITX_DEFINE_STATIC_ADDON_REGISTRY(staticAddon);
 FCITX_IMPORT_ADDON_FACTORY(staticAddon, keyboard);
 
+namespace {
+
+void testRadixTrie() {
+    RadixTrieBuilder builder;
+    builder.add("apple", 1, 20);
+    builder.add("application", 2, 10);
+    builder.add("app", 3, 5);
+    builder.add("app", 4, 15);
+    builder.add("caf\xc3\xa9", 5, 30);
+    builder.add("caf\xc3\xa8", 6, 40);
+
+    const auto bytes = builder.serialize();
+    RadixTrieView view;
+    FCITX_ASSERT(view.load(bytes));
+    FCITX_ASSERT(!view.empty());
+    FCITX_ASSERT(view.entryCount() == 6);
+    FCITX_ASSERT(view.nodeCount() == 4);
+    FCITX_ASSERT(view.edgeCount() == 7);
+
+    // Verify compressed single-chain edge labels from root ("app" and "caf").
+    const auto root = view.node(RadixTrieView::kRoot);
+    auto rootEdges = view.edges(root);
+    FCITX_ASSERT(rootEdges.size() == 2);
+    FCITX_ASSERT(rootEdges[0].label == "app");
+    FCITX_ASSERT(rootEdges[1].label == "caf");
+
+    const auto appMatch = view.walkPrefix("app");
+    FCITX_ASSERT(appMatch.has_value() && appMatch->remainingLabel.empty());
+    const auto appNode = view.node(appMatch->node);
+    auto appEntries = view.entries(appNode);
+    FCITX_ASSERT(appEntries.size() == 2);
+    FCITX_ASSERT(appEntries[0].value == 3);
+    FCITX_ASSERT(appEntries[0].weight == 5);
+    FCITX_ASSERT(appEntries[1].value == 4);
+    FCITX_ASSERT(appEntries[1].weight == 15);
+    FCITX_ASSERT(appNode.minWeight() == 5);
+
+    const auto mid = view.walkPrefix("appl");
+    FCITX_ASSERT(mid.has_value() && mid->remainingLabel.empty());
+
+    const auto midEdge = view.walkPrefix("applic");
+    FCITX_ASSERT(midEdge.has_value() && midEdge->remainingLabel == "ation");
+    auto midEntries = view.entries(view.node(midEdge->node));
+    FCITX_ASSERT(midEntries.size() == 1);
+    FCITX_ASSERT(midEntries[0].value == 2);
+
+    // Multi-byte UTF-8 keys sharing the leading 0xC3 byte must not split.
+    const auto cafe1 = view.walkPrefix("caf\xc3\xa9");
+    const auto cafe2 = view.walkPrefix("caf\xc3\xa8");
+    FCITX_ASSERT(cafe1.has_value() && cafe1->remainingLabel.empty());
+    FCITX_ASSERT(cafe2.has_value() && cafe2->remainingLabel.empty());
+    FCITX_ASSERT(view.entries(view.node(cafe1->node))[0].value == 5);
+    FCITX_ASSERT(view.entries(view.node(cafe2->node))[0].value == 6);
+
+    // Reject truncated, trailing, or unaligned buffers cleanly.
+    FCITX_ASSERT(!view.load(std::span{bytes}.first(bytes.size() - 1)));
+    FCITX_ASSERT(view.empty());
+
+    std::vector<std::byte> trailing(bytes.size() + 1);
+    std::ranges::copy(bytes, trailing.begin());
+    FCITX_ASSERT(!view.load(trailing));
+    FCITX_ASSERT(view.empty());
+
+    std::ranges::copy(bytes, trailing.begin() + 1);
+    FCITX_ASSERT(!view.load(std::span{trailing}.subspan(1)));
+    FCITX_ASSERT(view.empty());
+
+    // Reject overstated minWeight and cyclic internal edges.
+    auto badWeight = bytes;
+    const size_t rootMinWeightOff = sizeof(detail::RadixTrieHeader) + 8;
+    badWeight[rootMinWeightOff] = std::byte{0xFF};
+    badWeight[rootMinWeightOff + 1] = std::byte{0xFF};
+    FCITX_ASSERT(!view.load(badWeight));
+    FCITX_ASSERT(view.empty());
+
+    FCITX_ASSERT(view.load(bytes));
+    const size_t rootEdgeChildOff =
+        sizeof(detail::RadixTrieHeader) +
+        (view.nodeCount() * sizeof(detail::RadixTrieNodeData)) + 4;
+    auto cyclic = bytes;
+    cyclic[rootEdgeChildOff] = std::byte{0};
+    cyclic[rootEdgeChildOff + 1] = std::byte{0};
+    cyclic[rootEdgeChildOff + 2] = std::byte{0};
+    cyclic[rootEdgeChildOff + 3] = std::byte{0};
+    FCITX_ASSERT(!view.load(cyclic));
+    FCITX_ASSERT(view.empty());
+
+    // Builder rejects further mutations or re-serialization once serialized.
+    bool threwOnAdd = false;
+    try {
+        builder.add("apricot", 7, 1);
+    } catch (const std::logic_error &) {
+        threwOnAdd = true;
+    }
+    FCITX_ASSERT(threwOnAdd);
+
+    bool threwOnSerialize = false;
+    try {
+        (void)builder.serialize();
+    } catch (const std::logic_error &) {
+        threwOnSerialize = true;
+    }
+    FCITX_ASSERT(threwOnSerialize);
+
+    // Reject invalid UTF-8 or embedded NUL keys at build time, and support
+    // nodes with > 255 outgoing edges via CSR edgeStart offsets.
+    RadixTrieBuilder wideBuilder;
+    for (const auto badKey :
+         {std::string_view("\xff"), std::string_view("a\0b", 3)}) {
+        bool threwInvalidUtf8 = false;
+        try {
+            wideBuilder.add(badKey, 1, 1);
+        } catch (const std::invalid_argument &) {
+            threwInvalidUtf8 = true;
+        }
+        FCITX_ASSERT(threwInvalidUtf8);
+    }
+
+    constexpr uint32_t kWideFanout = 300;
+    for (uint32_t i = 0; i < kWideFanout; ++i) {
+        wideBuilder.add(utf8::UCS4ToUTF8(0x4E00U + (kWideFanout - 1U - i)), i,
+                        static_cast<uint16_t>(i + 1));
+    }
+    const auto wideBytes = wideBuilder.serialize();
+    RadixTrieView wideView;
+    FCITX_ASSERT(wideView.load(wideBytes));
+    FCITX_ASSERT(wideView.edges(wideView.node(RadixTrieView::kRoot)).size() ==
+                 kWideFanout);
+    for (uint32_t i = 0; i < kWideFanout; ++i) {
+        const auto key = utf8::UCS4ToUTF8(0x4E00U + (kWideFanout - 1U - i));
+        const auto match = wideView.walkPrefix(key);
+        FCITX_ASSERT(match.has_value() && match->remainingLabel.empty());
+        const auto entries = wideView.entries(wideView.node(match->node));
+        FCITX_ASSERT(entries.size() == 1 && entries[0].value == i);
+    }
+}
+
+} // namespace
+
 void scheduleEvent(EventDispatcher *dispatcher, Instance *instance) {
     dispatcher->schedule([instance]() {
         auto *spell = instance->addonManager().addon("spell", true);
         FCITX_ASSERT(spell);
+
+        auto hintCustom = [spell](const std::string &word, size_t limit = 8) {
+            return spell->call<ISpell::hintWithProvider>(
+                "en", SpellProvider::Custom, word, limit);
+        };
+
+        // Empty limit, empty input, and over-long input.
+        FCITX_ASSERT(hintCustom("the", 0).empty());
+        FCITX_ASSERT(hintCustom("").empty());
+        FCITX_ASSERT(hintCustom(std::string(200, 'a')).empty());
+
+        // Exact match ranks first and prefix completion uses word frequency.
+        auto resThe = hintCustom("the");
+        FCITX_ASSERT(!resThe.empty() && resThe[0] == "the");
+
+        auto resTh = hintCustom("th");
+        FCITX_ASSERT(!resTh.empty() && resTh[0] == "the");
+        FCITX_ASSERT(std::ranges::find(resTh, "that") != resTh.end());
+
+        auto resAp = hintCustom("ap");
+        FCITX_ASSERT(!resAp.empty());
+        for (const auto &item : resAp) {
+            FCITX_ASSERT(item.size() >= 2 &&
+                         charutils::tolower(item[0]) == 'a' &&
+                         charutils::tolower(item[1]) == 'p');
+        }
+
+        auto resProg = hintCustom("prog");
+        FCITX_ASSERT(!resProg.empty() && resProg[0] == "program");
+        FCITX_ASSERT(std::ranges::find(resProg, "programming") !=
+                     resProg.end());
+
+        // Transposition and typo corrections.
+        auto resTeh = hintCustom("teh");
+        FCITX_ASSERT(!resTeh.empty() && resTeh[0] == "the");
+
+        auto resWrold = hintCustom("wrold");
+        FCITX_ASSERT(!resWrold.empty() && resWrold[0] == "world");
+
+        auto resRecieve = hintCustom("recieve");
+        FCITX_ASSERT(!resRecieve.empty() && resRecieve[0] == "receive");
+
+        auto resAplle = hintCustom("aplle");
+        FCITX_ASSERT(!resAplle.empty() && resAplle[0] == "apple");
+
+        auto resAple = hintCustom("aple");
+        FCITX_ASSERT(std::ranges::find(resAple, "apple") != resAple.end());
+
+        auto resDefinately = hintCustom("definately");
+        FCITX_ASSERT(!resDefinately.empty() &&
+                     resDefinately[0] == "definitely");
+
+        auto resAlgoritm = hintCustom("algoritm");
+        FCITX_ASSERT(!resAlgoritm.empty() && resAlgoritm[0] == "algorithm");
+
+        // Apostrophe-free contraction matching and intrinsic capitalization.
+        auto resIm = hintCustom("im");
+        FCITX_ASSERT(!resIm.empty() && resIm[0] == "I'm");
+
+        auto resImCap = hintCustom("Im");
+        FCITX_ASSERT(!resImCap.empty() && resImCap[0] == "I'm");
+
+        auto resImUpper = hintCustom("IM");
+        FCITX_ASSERT(!resImUpper.empty() && resImUpper[0] == "I'M");
+
+        auto resIApos = hintCustom("i'");
+        FCITX_ASSERT(!resIApos.empty() && resIApos[0] == "I'm");
+
+        auto resIve = hintCustom("ive");
+        FCITX_ASSERT(!resIve.empty() && resIve[0] == "I've");
+
+        auto resOhare = hintCustom("ohare");
+        FCITX_ASSERT(!resOhare.empty() && resOhare[0] == "O'Hare");
+
+        // Dual-case month entries and deduplication on capitalized input.
+        auto resMay = hintCustom("may");
+        FCITX_ASSERT(resMay.size() >= 2 && resMay[0] == "may" &&
+                     resMay[1] == "May");
+
+        auto resMayCap = hintCustom("May");
+        FCITX_ASSERT(!resMayCap.empty() && resMayCap[0] == "May");
+        FCITX_ASSERT(std::ranges::count(resMayCap, "May") == 1);
+
+        auto resMayCapLimit = hintCustom("May", 2);
+        FCITX_ASSERT(resMayCapLimit.size() == 2 && resMayCapLimit[0] == "May" &&
+                     resMayCapLimit[1] != "May");
+
+        auto resEnglish = hintCustom("english");
+        FCITX_ASSERT(!resEnglish.empty() && resEnglish[0] == "English");
+
+        auto resGoog = hintCustom("goog");
+        FCITX_ASSERT(!resGoog.empty() && resGoog[0] == "Google");
+
+        auto resGoogle = hintCustom("google");
+        FCITX_ASSERT(!resGoogle.empty() && resGoogle[0] == "Google");
+
+        auto resIph = hintCustom("iph");
+        FCITX_ASSERT(!resIph.empty() && resIph[0] == "iPhone");
+
+        auto resIphone = hintCustom("iphone");
+        FCITX_ASSERT(!resIphone.empty() && resIphone[0] == "iPhone");
+
+        auto resIphoneCap = hintCustom("Iphone");
+        FCITX_ASSERT(!resIphoneCap.empty() && resIphoneCap[0] == "iPhone");
+
+        auto resYoutu = hintCustom("youtu");
+        FCITX_ASSERT(!resYoutu.empty() && resYoutu[0] == "YouTube");
+
+        auto resGithub = hintCustom("github");
+        FCITX_ASSERT(!resGithub.empty() && resGithub[0] == "GitHub");
+
+        auto resGith = hintCustom("gith");
+        FCITX_ASSERT(!resGith.empty() && resGith[0] == "GitHub");
+
+        auto resGit = hintCustom("git");
+        FCITX_ASSERT(!resGit.empty() && resGit[0] == "git");
+
+        auto resApp = hintCustom("app");
+        FCITX_ASSERT(!resApp.empty() && resApp[0] == "app");
+
+        auto resCpu = hintCustom("cpu");
+        FCITX_ASSERT(!resCpu.empty() && resCpu[0] == "CPU");
+
+        auto resPc = hintCustom("pc");
+        FCITX_ASSERT(!resPc.empty() && resPc[0] == "PC");
+
+        auto resTv = hintCustom("tv");
+        FCITX_ASSERT(!resTv.empty() && resTv[0] == "TV");
+
+        auto resEma = hintCustom("ema");
+        FCITX_ASSERT(!resEma.empty() && resEma[0] == "email");
+
+        auto resNa = hintCustom("na");
+        FCITX_ASSERT(!resNa.empty() && resNa[0] == "name");
+
+        auto resLos = hintCustom("los");
+        FCITX_ASSERT(!resLos.empty() && resLos[0] == "lost");
+
+        auto resJan = hintCustom("jan");
+        FCITX_ASSERT(!resJan.empty() && resJan[0] == "January");
+
+        auto resOk = hintCustom("ok");
+        FCITX_ASSERT(!resOk.empty() && resOk[0] == "ok");
+
+        auto resDont = hintCustom("dont");
+        FCITX_ASSERT(!resDont.empty() && resDont[0] == "don't");
+
+        auto resCant = hintCustom("cant");
+        FCITX_ASSERT(!resCant.empty() && resCant[0] == "can't");
+
+        auto resDoesnt = hintCustom("doesnt");
+        FCITX_ASSERT(!resDoesnt.empty() && resDoesnt[0] == "doesn't");
+
+        auto resYoure = hintCustom("youre");
+        FCITX_ASSERT(!resYoure.empty() && resYoure[0] == "you're");
+
+        auto resThats = hintCustom("thats");
+        FCITX_ASSERT(!resThats.empty() && resThats[0] == "that's");
+
+        auto resTheyre = hintCustom("theyre");
+        FCITX_ASSERT(!resTheyre.empty() && resTheyre[0] == "they're");
+
+        auto resWhats = hintCustom("whats");
+        FCITX_ASSERT(!resWhats.empty() && resWhats[0] == "what's");
+
+        auto resWasnt = hintCustom("wasnt");
+        FCITX_ASSERT(!resWasnt.empty() && resWasnt[0] == "wasn't");
+
+        auto resWheres = hintCustom("wheres");
+        FCITX_ASSERT(!resWheres.empty() && resWheres[0] == "where's");
+
+        auto resIts = hintCustom("its");
+        FCITX_ASSERT(resIts.size() >= 2 && resIts[0] == "its" &&
+                     resIts[1] == "it's");
+
+        // Capitalization and delimiter prefix preservation.
+        auto resCap = hintCustom("Teh");
+        FCITX_ASSERT(!resCap.empty() && resCap[0] == "The");
+
+        auto resUpper = hintCustom("PROG");
+        FCITX_ASSERT(!resUpper.empty() && resUpper[0] == "PROGRAM");
+
+        auto resDelim = hintCustom("apple-th");
+        FCITX_ASSERT(!resDelim.empty() && resDelim[0] == "apple-the");
+
         InputMethodGroup group("Test");
         // Make sure custom xkb does not kick in.
         group.setDefaultLayout("us");
@@ -67,6 +403,7 @@ void scheduleEvent(EventDispatcher *dispatcher, Instance *instance) {
 }
 
 int main() {
+    testRadixTrie();
     setupTestingEnvironmentPath(
         FCITX5_BINARY_DIR, {"bin"},
         {"test", "src/modules", FCITX5_SOURCE_DIR "/src/modules"});
